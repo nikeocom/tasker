@@ -2,7 +2,7 @@ use tauri::{AppHandle, State};
 
 use crate::db::{self, Db};
 use crate::git::{PollKind, Poller};
-use crate::model::{AppState, TaskStatus};
+use crate::model::{normalize_http_url, AppState, TaskStatus};
 use crate::tray;
 
 fn paint_tray(app: &AppHandle, state: &AppState) {
@@ -60,6 +60,29 @@ pub fn create_task(app: AppHandle, db: State<Db>, project_id: String, number: St
 pub fn set_task_status(app: AppHandle, db: State<Db>, id: String, status: String) -> Result<AppState, String> {
     let status = TaskStatus::parse(&status)?;
     db::write_state(&db, |conn| db::set_task_status(conn, &id, status), |state| paint_tray(&app, state))
+}
+
+#[tauri::command]
+pub fn set_task_links(app: AppHandle, db: State<Db>, id: String, task_url: String, mr_url: String) -> Result<AppState, String> {
+    db::write_state(
+        &db,
+        |conn| db::set_task_links(conn, &id, &task_url, &mr_url),
+        |state| paint_tray(&app, state),
+    )
+}
+
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    let url = normalize_http_url(&url)?.ok_or_else(|| "Пустая ссылка".to_string())?;
+    let status = std::process::Command::new("open")
+        .arg(&url)
+        .status()
+        .map_err(|error| format!("Не удалось открыть ссылку: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Не удалось открыть ссылку".into())
+    }
 }
 
 #[tauri::command]

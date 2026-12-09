@@ -90,6 +90,8 @@ pub struct Task {
     pub number: i64,
     pub title: String,
     pub status: TaskStatus,
+    pub task_url: Option<String>,
+    pub mr_url: Option<String>,
     pub merged_commit: Option<String>,
     pub merged_subject: Option<String>,
     pub created_at: String,
@@ -147,6 +149,24 @@ pub fn normalize_task_number(input: &str) -> Result<i64, String> {
     Ok(number)
 }
 
+pub fn normalize_http_url(input: &str) -> Result<Option<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 2000 {
+        return Err("Ссылка слишком длинная".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Ссылка должна начинаться с http:// или https://".into());
+    }
+    if trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("В ссылке не должно быть пробелов".into());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 pub fn normalize_branch(input: &str) -> Result<String, String> {
     let mut branch = input.trim();
     if branch.is_empty() {
@@ -179,5 +199,17 @@ mod tests {
         assert_eq!(normalize_task_number("  #0123 ").unwrap(), 123);
         assert!(normalize_task_number("0").is_err());
         assert!(normalize_task_number("12a").is_err());
+    }
+
+    #[test]
+    fn accepts_http_links_and_rejects_other_schemes() {
+        assert_eq!(normalize_http_url("  ").unwrap(), None);
+        assert_eq!(
+            normalize_http_url(" https://gitlab.example/mr/3 ").unwrap().as_deref(),
+            Some("https://gitlab.example/mr/3")
+        );
+        assert!(normalize_http_url("javascript:alert(1)").is_err());
+        assert!(normalize_http_url("file:///etc/passwd").is_err());
+        assert!(normalize_http_url("https://example.com/a b").is_err());
     }
 }

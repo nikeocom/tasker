@@ -25,6 +25,14 @@ export function setTaskStatus(id: string, status: string): Promise<AppState> {
   return invoke("set_task_status", { id, status });
 }
 
+export function setTaskLinks(id: string, taskUrl: string, mrUrl: string): Promise<AppState> {
+  return invoke("set_task_links", { id, taskUrl, mrUrl });
+}
+
+export function openUrl(url: string): Promise<void> {
+  return invoke("open_url", { url });
+}
+
 export function deleteTask(id: string): Promise<AppState> {
   return invoke("delete_task", { id });
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { createProject, createTask, deleteProject, deleteTask, getState, setProjectRepo, setTaskStatus, setView } from "./api";
+import { createProject, createTask, deleteProject, deleteTask, getState, openUrl, setProjectRepo, setTaskLinks, setTaskStatus, setView } from "./api";
 import { CompactView } from "./components/CompactView";
 import { FullView } from "./components/FullView";
 import { ProjectComposer } from "./components/ProjectComposer";
@@ -48,6 +48,25 @@ export function App() {
     }
   }
 
+  async function saveLinks(id: string, taskUrl: string, mrUrl: string) {
+    try {
+      accept(await setTaskLinks(id, taskUrl, mrUrl));
+      setError(null);
+    } catch (reason) {
+      setError(errorText(reason));
+      throw reason;
+    }
+  }
+
+  async function openExternal(url: string) {
+    try {
+      await openUrl(url);
+      setError(null);
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+  }
+
   const view = state?.view ?? "compact";
 
   return (
@@ -75,12 +94,14 @@ export function App() {
         {state == null ? (
           <p className="empty">Загрузка…</p>
         ) : view === "compact" ? (
-          <CompactView projects={state.projects} />
+          <CompactView projects={state.projects} onOpenUrl={(url) => openExternal(url)} />
         ) : (
           <FullView
             projects={state.projects}
             onCreateTask={(projectId, number, title) => run(() => createTask(projectId, number, title))}
             onStatus={(id, status) => run(() => setTaskStatus(id, status as TaskStatus))}
+            onSaveLinks={(id, taskUrl, mrUrl) => saveLinks(id, taskUrl, mrUrl)}
+            onOpenUrl={(url) => openExternal(url)}
             onDeleteTask={(id) => run(() => deleteTask(id))}
             onDeleteProject={(id) => run(() => deleteProject(id))}
             onSaveRepo={(id, repoPath, watchBranch) => run(() => setProjectRepo(id, repoPath, watchBranch))}

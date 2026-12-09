@@ -51,6 +51,8 @@ pub fn run() {
             commands::set_project_repo,
             commands::create_task,
             commands::set_task_status,
+            commands::set_task_links,
+            commands::open_url,
             commands::delete_task,
             commands::set_view,
         ])

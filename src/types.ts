@@ -16,6 +16,8 @@ export interface Task {
   number: number;
   title: string;
   status: TaskStatus;
+  taskUrl: string | null;
+  mrUrl: string | null;
   mergedCommit: string | null;
   mergedSubject: string | null;
   createdAt: string;

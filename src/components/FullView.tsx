@@ -6,6 +6,8 @@ interface Props {
   projects: Project[];
   onCreateTask: (projectId: string, number: string, title: string) => Promise<void>;
   onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
+  onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
+  onOpenUrl: (url: string) => Promise<void>;
   onDeleteTask: (taskId: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onSaveRepo: (projectId: string, repoPath: string, watchBranch: string) => Promise<void>;
@@ -24,6 +26,8 @@ export function FullView(props: Props) {
           project={project}
           onCreateTask={props.onCreateTask}
           onStatus={props.onStatus}
+          onSaveLinks={props.onSaveLinks}
+          onOpenUrl={props.onOpenUrl}
           onDeleteTask={props.onDeleteTask}
           onDeleteProject={props.onDeleteProject}
           onSaveRepo={props.onSaveRepo}
@@ -37,6 +41,8 @@ function ProjectCard({
   project,
   onCreateTask,
   onStatus,
+  onSaveLinks,
+  onOpenUrl,
   onDeleteTask,
   onDeleteProject,
   onSaveRepo,
@@ -170,6 +176,8 @@ function ProjectCard({
                   key={task.id}
                   task={task}
                   onStatus={onStatus}
+                  onSaveLinks={onSaveLinks}
+                  onOpenUrl={onOpenUrl}
                   onDelete={onDeleteTask}
                 />
               ))}
@@ -186,6 +194,7 @@ function ProjectCard({
             <li key={task.id}>
               <span className="task-number">{task.number}</span>
               <span className="task-title">{task.title}</span>
+              <TaskLinks task={task} onSaveLinks={onSaveLinks} onOpenUrl={onOpenUrl} />
               {task.mergedSubject ? <span className="subject">{task.mergedSubject}</span> : null}
               <button type="button" className="quiet" onClick={() => void onStatus(task.id, "testing")}>
                 Вернуть на тестирование
@@ -201,10 +210,14 @@ function ProjectCard({
 function TaskCard({
   task,
   onStatus,
+  onSaveLinks,
+  onOpenUrl,
   onDelete,
 }: {
   task: Task;
   onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
+  onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
+  onOpenUrl: (url: string) => Promise<void>;
   onDelete: (taskId: string) => Promise<void>;
 }) {
   return (
@@ -213,6 +226,7 @@ function TaskCard({
         <span className="task-number">{task.number}</span>
         <span className="task-title">{task.title}</span>
       </div>
+      <TaskLinks task={task} onSaveLinks={onSaveLinks} onOpenUrl={onOpenUrl} />
       <div className="task-actions">
         <select
           aria-label={`Статус задачи ${task.number}`}
@@ -230,5 +244,94 @@ function TaskCard({
         </button>
       </div>
     </article>
+  );
+}
+
+function TaskLinks({
+  task,
+  onSaveLinks,
+  onOpenUrl,
+}: {
+  task: Task;
+  onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
+  onOpenUrl: (url: string) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [taskUrl, setTaskUrl] = useState(task.taskUrl ?? "");
+  const [mrUrl, setMrUrl] = useState(task.mrUrl ?? "");
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    setTaskUrl(task.taskUrl ?? "");
+    setMrUrl(task.mrUrl ?? "");
+  }, [task.taskUrl, task.mrUrl]);
+
+  function cancel() {
+    setTaskUrl(task.taskUrl ?? "");
+    setMrUrl(task.mrUrl ?? "");
+    setEditing(false);
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    try {
+      await onSaveLinks(task.id, taskUrl, mrUrl);
+      setEditing(false);
+    } catch {
+      // The banner already shows the reason, and the draft stays open.
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (editing) {
+    return (
+      <form className="link-editor" onSubmit={(event) => void save(event)}>
+        <input
+          value={taskUrl}
+          onChange={(event) => setTaskUrl(event.target.value)}
+          placeholder="Ссылка на задачу"
+          aria-label={`Ссылка на задачу ${task.number}`}
+          spellCheck={false}
+          autoFocus
+        />
+        <input
+          value={mrUrl}
+          onChange={(event) => setMrUrl(event.target.value)}
+          placeholder="Ссылка на MR"
+          aria-label={`Ссылка на MR ${task.number}`}
+          spellCheck={false}
+        />
+        <span className="link-actions">
+          <button type="submit" disabled={pending}>
+            Сохранить
+          </button>
+          <button type="button" className="quiet" onClick={cancel}>
+            Отмена
+          </button>
+        </span>
+      </form>
+    );
+  }
+
+  const hasLink = task.taskUrl != null || task.mrUrl != null;
+  return (
+    <div className="task-links">
+      {task.taskUrl ? (
+        <button type="button" className="text-link" onClick={() => void onOpenUrl(task.taskUrl!)}>
+          Задача
+        </button>
+      ) : null}
+      {task.mrUrl ? (
+        <button type="button" className="text-link" onClick={() => void onOpenUrl(task.mrUrl!)}>
+          MR
+        </button>
+      ) : null}
+      <button type="button" className="quiet tiny" onClick={() => setEditing(true)}>
+        {hasLink ? "Изменить" : "+ ссылки"}
+      </button>
+    </div>
   );
 }

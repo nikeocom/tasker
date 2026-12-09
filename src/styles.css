@@ -153,7 +153,7 @@ main {
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
 }
 
-.compact-head, .compact li {
+.compact-head, .compact-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) repeat(4, 42px);
   gap: 6px;
@@ -180,10 +180,46 @@ main {
 }
 
 .compact li {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   background: var(--bg-raised);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 8px;
+}
+
+.compact-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.compact-chip {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 7px;
+  background: rgba(127, 127, 127, 0.06);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+}
+
+button.compact-chip {
+  cursor: pointer;
+  color: var(--ink);
+}
+
+button.compact-chip:hover {
+  border-color: var(--review-ink);
+  color: var(--review-ink);
+}
+
+.compact-chip.review {
+  background: var(--review);
+  color: var(--review-ink);
 }
 
 .project-name, .project h2 {
@@ -300,6 +336,37 @@ main {
 .task-actions select { flex: 1; padding: 4px 6px; }
 
 .task-actions button { padding: 4px 6px; }
+
+.task-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.tiny { padding: 2px 4px; font-size: 12px; }
+
+.text-link {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  color: var(--review-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.link-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.link-editor input { padding: 4px 6px; font-size: 12px; }
+
+.link-actions { display: flex; gap: 4px; }
+
+.link-actions button { padding: 4px 6px; }
 
 .merged summary {
   cursor: pointer;
