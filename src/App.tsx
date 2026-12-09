@@ -1,0 +1,92 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { createProject, createTask, deleteProject, deleteTask, getState, setProjectRepo, setTaskStatus, setView } from "./api";
+import { CompactView } from "./components/CompactView";
+import { FullView } from "./components/FullView";
+import { ProjectComposer } from "./components/ProjectComposer";
+import { errorText, type AppState, type TaskStatus } from "./types";
+
+export function App() {
+  const [state, setState] = useState<AppState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const revision = useRef(0);
+
+  const accept = useCallback((next: AppState) => {
+    if (next.revision < revision.current) return;
+    revision.current = next.revision;
+    setState(next);
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    void listen<AppState>("state-changed", (event) => {
+      if (alive) accept(event.payload);
+    }).then((stop) => {
+      if (!alive) stop();
+      else unlisten = stop;
+    });
+    void getState()
+      .then((next) => {
+        if (alive) accept(next);
+      })
+      .catch((reason: unknown) => {
+        if (alive) setError(errorText(reason));
+      });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [accept]);
+
+  async function run(action: () => Promise<AppState>) {
+    try {
+      accept(await action());
+      setError(null);
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+  }
+
+  const view = state?.view ?? "compact";
+
+  return (
+    <div className={view === "full" ? "app full-mode" : "app"}>
+      <header className="top">
+        <div>
+          <h1>Tasker</h1>
+          <p>На ревью: {state?.reviewCount ?? "—"}</p>
+        </div>
+        <div className="switch" role="group" aria-label="Вид">
+          <button type="button" aria-pressed={view === "compact"} onClick={() => void run(() => setView("compact"))}>
+            Сокращённо
+          </button>
+          <button type="button" aria-pressed={view === "full"} onClick={() => void run(() => setView("full"))}>
+            Полностью
+          </button>
+        </div>
+      </header>
+
+      {error ? <p className="banner">{error}</p> : null}
+
+      <ProjectComposer onCreate={(name) => run(() => createProject(name))} />
+
+      <main>
+        {state == null ? (
+          <p className="empty">Загрузка…</p>
+        ) : view === "compact" ? (
+          <CompactView projects={state.projects} />
+        ) : (
+          <FullView
+            projects={state.projects}
+            onCreateTask={(projectId, number, title) => run(() => createTask(projectId, number, title))}
+            onStatus={(id, status) => run(() => setTaskStatus(id, status as TaskStatus))}
+            onDeleteTask={(id) => run(() => deleteTask(id))}
+            onDeleteProject={(id) => run(() => deleteProject(id))}
+            onSaveRepo={(id, repoPath, watchBranch) => run(() => setProjectRepo(id, repoPath, watchBranch))}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
