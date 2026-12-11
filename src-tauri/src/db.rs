@@ -8,7 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::model::{
-    next_color, normalize_branch, normalize_http_url, normalize_task_number, AppState, ProjectDetails, StatusCounts, Task, TaskStatus,
+    next_color, normalize_branch, normalize_column_name, normalize_http_url, normalize_task_number, AppState, Column, ProjectDetails, Task,
+    TaskStatus,
 };
 
 pub struct Db {
@@ -71,21 +72,33 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             status TEXT NOT NULL,
             task_url TEXT,
             mr_url TEXT,
+            column_id TEXT,
             merged_commit TEXT,
             merged_subject TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(project_id, number)
         );
+        CREATE TABLE IF NOT EXISTS columns (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            is_review INTEGER NOT NULL DEFAULT 0,
+            is_testing INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS tasks_project_idx ON tasks(project_id);
+        CREATE INDEX IF NOT EXISTS columns_project_idx ON columns(project_id);
         ",
     )
     .map_err(|error| format!("Не удалось создать схему: {error}"))?;
-    ensure_task_link_columns(conn)
+    ensure_task_link_columns(conn)?;
+    ensure_task_column_id(conn)?;
+    ensure_project_columns(conn)
 }
 
 fn task_column_names(conn: &Connection) -> Result<Vec<String>, String> {
@@ -107,6 +120,77 @@ fn ensure_task_link_columns(conn: &Connection) -> Result<(), String> {
     if !columns.iter().any(|column| column == "mr_url") {
         conn.execute("ALTER TABLE tasks ADD COLUMN mr_url TEXT", [])
             .map_err(|error| format!("Не удалось добавить ссылку на MR: {error}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_task_column_id(conn: &Connection) -> Result<(), String> {
+    let columns = task_column_names(conn)?;
+    if !columns.iter().any(|column| column == "column_id") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN column_id TEXT", [])
+            .map_err(|error| format!("Не удалось добавить колонку задачи: {error}"))?;
+    }
+    Ok(())
+}
+
+const DEFAULT_COLUMNS: [(&str, &str, i64, i64, i64); 4] = [
+    ("todo", "Надо сделать", 0, 0, 0),
+    ("in_progress", "В работе", 1, 0, 0),
+    ("review", "На ревью", 2, 1, 0),
+    ("testing", "На тестировании", 3, 0, 1),
+];
+
+fn seed_default_columns(conn: &Connection, project_id: &str) -> Result<[String; 4], String> {
+    let mut ids = [String::new(), String::new(), String::new(), String::new()];
+    for (index, (_status, name, position, is_review, is_testing)) in DEFAULT_COLUMNS.iter().enumerate() {
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO columns (id, project_id, name, position, is_review, is_testing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, project_id, name, position, is_review, is_testing],
+        )
+        .map_err(|error| error.to_string())?;
+        ids[index] = id;
+    }
+    Ok(ids)
+}
+
+fn ensure_project_columns(conn: &Connection) -> Result<(), String> {
+    let mut statement = conn
+        .prepare("SELECT id FROM projects")
+        .map_err(|error| error.to_string())?;
+    let project_ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    drop(statement);
+    for project_id in project_ids {
+        let existing: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM columns WHERE project_id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if existing > 0 {
+            continue;
+        }
+        let ids = seed_default_columns(conn, &project_id)?;
+        for (index, (status, _name, _position, _review, _testing)) in DEFAULT_COLUMNS.iter().enumerate() {
+            conn.execute(
+                "UPDATE tasks SET column_id = ?1
+                 WHERE project_id = ?2 AND status = ?3 AND column_id IS NULL",
+                params![ids[index], project_id, status],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        conn.execute(
+            "UPDATE tasks SET column_id = ?1
+             WHERE project_id = ?2 AND status != 'merged' AND column_id IS NULL",
+            params![ids[0], project_id],
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -177,9 +261,12 @@ pub fn load_state(conn: &Connection) -> Result<AppState, String> {
     for project in project_rows {
         let project = project.map_err(|error| error.to_string())?;
         let tasks = load_tasks(conn, &project.id)?;
-        let mut counts = StatusCounts::default();
-        for task in &tasks {
-            counts.bump(task.status);
+        let mut columns = load_columns(conn, &project.id)?;
+        for column in &mut columns {
+            column.count = tasks
+                .iter()
+                .filter(|task| task.status != TaskStatus::Merged && task.column_id.as_deref() == Some(column.id.as_str()))
+                .count() as i64;
         }
         projects.push(ProjectDetails {
             id: project.id,
@@ -190,11 +277,16 @@ pub fn load_state(conn: &Connection) -> Result<AppState, String> {
             git_error: project.git_error,
             created_at: project.created_at,
             updated_at: project.updated_at,
-            counts,
+            columns,
             tasks,
         });
     }
-    let review_count = projects.iter().map(|project| project.counts.review).sum();
+    let review_count = projects
+        .iter()
+        .flat_map(|project| &project.columns)
+        .filter(|column| column.is_review)
+        .map(|column| column.count)
+        .sum();
     Ok(AppState {
         view,
         projects,
@@ -214,10 +306,32 @@ struct ProjectRow {
     updated_at: String,
 }
 
+fn load_columns(conn: &Connection, project_id: &str) -> Result<Vec<Column>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, name, position, is_review, is_testing
+             FROM columns WHERE project_id = ?1 ORDER BY position ASC, id ASC",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![project_id], |row| {
+            Ok(Column {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                position: row.get(2)?,
+                is_review: row.get::<_, i64>(3)? != 0,
+                is_testing: row.get::<_, i64>(4)? != 0,
+                count: 0,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
 fn load_tasks(conn: &Connection, project_id: &str) -> Result<Vec<Task>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT id, project_id, number, title, status, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at
+            "SELECT id, project_id, number, title, status, column_id, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at
              FROM tasks WHERE project_id = ?1 ORDER BY number ASC, id ASC",
         )
         .map_err(|error| error.to_string())?;
@@ -233,21 +347,24 @@ fn load_tasks(conn: &Connection, project_id: &str) -> Result<Vec<Task>, String> 
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
-                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(9)?,
                 row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     let mut tasks = Vec::new();
     for row in rows {
-        let (id, project_id, number, title, status, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at) =
+        let (id, project_id, number, title, status, column_id, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at) =
             row.map_err(|error| error.to_string())?;
+        let status = TaskStatus::from_db(&status);
         tasks.push(Task {
             id,
             project_id,
             number,
             title,
-            status: TaskStatus::parse(&status)?,
+            column_id: if status == TaskStatus::Merged { None } else { column_id },
+            status,
             task_url,
             mr_url,
             merged_commit,
@@ -276,12 +393,14 @@ pub fn create_project(conn: &Connection, name: &str) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     let timestamp = now();
+    let id = Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO projects (id, name, color, repo_path, watch_branch, git_error, created_at, updated_at)
          VALUES (?1, ?2, ?3, NULL, 'dev', NULL, ?4, ?4)",
-        params![Uuid::new_v4().to_string(), name, next_color(&colors), timestamp],
+        params![id, name, next_color(&colors), timestamp],
     )
     .map_err(|error| error.to_string())?;
+    seed_default_columns(conn, &id)?;
     Ok(())
 }
 
@@ -337,11 +456,22 @@ pub fn create_task(conn: &Connection, project_id: &str, number: &str, title: &st
     if exists == 0 {
         return Err("Проект не найден".into());
     }
+    let column_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM columns WHERE project_id = ?1 ORDER BY position ASC, id ASC LIMIT 1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(column_id) = column_id else {
+        return Err("У проекта нет колонок".into());
+    };
     let timestamp = now();
     match conn.execute(
-        "INSERT INTO tasks (id, project_id, number, title, status, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'todo', NULL, NULL, NULL, NULL, ?5, ?5)",
-        params![Uuid::new_v4().to_string(), project_id, number, title, timestamp],
+        "INSERT INTO tasks (id, project_id, number, title, status, column_id, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, NULL, NULL, NULL, NULL, ?6, ?6)",
+        params![Uuid::new_v4().to_string(), project_id, number, title, column_id, timestamp],
     ) {
         Ok(_) => Ok(()),
         Err(rusqlite::Error::SqliteFailure(error, _))
@@ -353,29 +483,117 @@ pub fn create_task(conn: &Connection, project_id: &str, number: &str, title: &st
     }
 }
 
-pub fn set_task_status(conn: &Connection, id: &str, status: TaskStatus) -> Result<(), String> {
-    if status == TaskStatus::Merged {
-        return Err("Статус «влита» ставится по коммиту в ветке".into());
+pub fn create_column(conn: &Connection, project_id: &str, name: &str) -> Result<(), String> {
+    let name = normalize_column_name(name)?;
+    let exists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM projects WHERE id = ?1", params![project_id], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if exists == 0 {
+        return Err("Проект не найден".into());
     }
-    let current: String = conn
-        .query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
+    let duplicate: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM columns WHERE project_id = ?1 AND name = ?2",
+            params![project_id, name],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if duplicate > 0 {
+        return Err("Такая колонка уже есть".into());
+    }
+    let position: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM columns WHERE project_id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    conn.execute(
+        "INSERT INTO columns (id, project_id, name, position, is_review, is_testing)
+         VALUES (?1, ?2, ?3, ?4, 0, 0)",
+        params![Uuid::new_v4().to_string(), project_id, name, position],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub fn delete_column(conn: &Connection, id: &str) -> Result<(), String> {
+    let project_id: String = conn
+        .query_row("SELECT project_id FROM columns WHERE id = ?1", params![id], |row| row.get(0))
         .optional()
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| "Задача не найдена".to_string())?;
-    let current = TaskStatus::parse(&current)?;
-    if current == TaskStatus::Merged && status != TaskStatus::Testing {
-        return Err("Влитую задачу можно вернуть только на тестирование".into());
+        .ok_or_else(|| "Колонка не найдена".to_string())?;
+    let mut statement = conn
+        .prepare("SELECT id, position FROM columns WHERE project_id = ?1 ORDER BY position ASC, id ASC")
+        .map_err(|error| error.to_string())?;
+    let columns = statement
+        .query_map(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    drop(statement);
+    if columns.len() < 2 {
+        return Err("Нужна хотя бы одна колонка".into());
     }
-    let clear_merge = current == TaskStatus::Merged;
-    let updated = if clear_merge {
+    let index = columns
+        .iter()
+        .position(|(column_id, _)| column_id == id)
+        .ok_or_else(|| "Колонка не найдена".to_string())?;
+    let fallback = if index > 0 { index - 1 } else { index + 1 };
+    let fallback_id = &columns[fallback].0;
+    conn.execute_batch("BEGIN").map_err(|error| error.to_string())?;
+    let moved = conn.execute(
+        "UPDATE tasks SET column_id = ?1, updated_at = ?2 WHERE column_id = ?3 AND status != 'merged'",
+        params![fallback_id, now(), id],
+    );
+    if let Err(error) = moved {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(error.to_string());
+    }
+    let deleted = conn.execute("DELETE FROM columns WHERE id = ?1", params![id]);
+    match deleted {
+        Ok(0) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err("Колонка не найдена".into())
+        }
+        Ok(_) => conn.execute_batch("COMMIT").map_err(|error| error.to_string()),
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error.to_string())
+        }
+    }
+}
+
+pub fn set_task_column(conn: &Connection, id: &str, column_id: &str) -> Result<(), String> {
+    let task: Option<(String, String)> = conn
+        .query_row(
+            "SELECT project_id, status FROM tasks WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((project_id, status)) = task else {
+        return Err("Задача не найдена".into());
+    };
+    let column_project: Option<String> = conn
+        .query_row("SELECT project_id FROM columns WHERE id = ?1", params![column_id], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if column_project.as_deref() != Some(project_id.as_str()) {
+        return Err("Колонка не из этого проекта".into());
+    }
+    let updated = if status == "merged" {
         conn.execute(
-            "UPDATE tasks SET status = ?1, merged_commit = NULL, merged_subject = NULL, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now(), id],
+            "UPDATE tasks
+             SET status = 'active', column_id = ?1, merged_commit = NULL, merged_subject = NULL, updated_at = ?2
+             WHERE id = ?3",
+            params![column_id, now(), id],
         )
     } else {
         conn.execute(
-            "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now(), id],
+            "UPDATE tasks SET column_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![column_id, now(), id],
         )
     }
     .map_err(|error| error.to_string())?;
@@ -467,7 +685,7 @@ pub fn mark_merged_if_open(conn: &Connection, task_id: &str, sha: &str, subject:
     let updated = conn
         .execute(
             "UPDATE tasks
-             SET status = 'merged', merged_commit = ?1, merged_subject = ?2, updated_at = ?3
+             SET status = 'merged', column_id = NULL, merged_commit = ?1, merged_subject = ?2, updated_at = ?3
              WHERE id = ?4 AND status != 'merged'",
             params![sha, subject, now(), task_id],
         )
@@ -554,5 +772,76 @@ mod tests {
         assert!(columns.iter().any(|column| column == "task_url"));
         assert!(columns.iter().any(|column| column == "mr_url"));
         migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn keeps_existing_review_tasks_in_the_review_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL,
+                repo_path TEXT, watch_branch TEXT NOT NULL DEFAULT 'dev', git_error TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
+                merged_commit TEXT, merged_subject TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE(project_id, number)
+            );
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, color, watch_branch, created_at, updated_at)
+             VALUES ('p1', 'glcore', '#E5484D', 'dev', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, number, title, status, created_at, updated_at)
+             VALUES ('t1', 'p1', 12, 'Оплата', 'review', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let state = load_state(&conn).unwrap();
+        assert_eq!(state.review_count, 1);
+        let review = state.projects[0].columns.iter().find(|column| column.is_review).unwrap();
+        assert_eq!(review.count, 1);
+        assert_eq!(state.projects[0].tasks[0].column_id.as_deref(), Some(review.id.as_str()));
+        assert_eq!(state.projects[0].tasks[0].status, TaskStatus::Active);
+    }
+
+    #[test]
+    fn adds_a_column_and_moves_tasks_when_it_is_deleted() {
+        let conn = open_memory();
+        create_project(&conn, "glcore").unwrap();
+        let project_id = load_state(&conn).unwrap().projects[0].id.clone();
+        create_task(&conn, &project_id, "12", "Оплата").unwrap();
+        create_column(&conn, &project_id, "  Готово ").unwrap();
+        assert!(create_column(&conn, &project_id, "Готово").is_err());
+
+        let state = load_state(&conn).unwrap();
+        let custom = state.projects[0].columns.iter().find(|column| column.name == "Готово").unwrap();
+        let task_id = state.projects[0].tasks[0].id.clone();
+        set_task_column(&conn, &task_id, &custom.id).unwrap();
+        delete_column(&conn, &custom.id).unwrap();
+
+        let state = load_state(&conn).unwrap();
+        let testing = state.projects[0].columns.iter().find(|column| column.is_testing).unwrap();
+        assert_eq!(state.projects[0].tasks[0].column_id.as_deref(), Some(testing.id.as_str()));
+        assert!(state.projects[0].columns.iter().all(|column| column.name != "Готово"));
+
+        let mut ids: Vec<String> = state.projects[0].columns.iter().map(|column| column.id.clone()).collect();
+        while ids.len() > 1 {
+            delete_column(&conn, ids.last().unwrap()).unwrap();
+            ids.pop();
+        }
+        assert!(delete_column(&conn, &ids[0]).is_err());
     }
 }

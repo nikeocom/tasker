@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { createProject, createTask, deleteProject, deleteTask, getState, openUrl, setProjectRepo, setTaskLinks, setTaskStatus, setView } from "./api";
+import { createColumn, createProject, createTask, deleteColumn, deleteProject, deleteTask, getState, openUrl, setProjectRepo, setTaskColumn, setTaskLinks, setView } from "./api";
 import { CompactView } from "./components/CompactView";
 import { FullView } from "./components/FullView";
 import { ProjectComposer } from "./components/ProjectComposer";
-import { errorText, type AppState, type TaskStatus } from "./types";
+import { errorText, type AppState } from "./types";
 
 export function App() {
   const [state, setState] = useState<AppState | null>(null);
@@ -58,6 +58,16 @@ export function App() {
     }
   }
 
+  async function addColumn(projectId: string, name: string) {
+    try {
+      accept(await createColumn(projectId, name));
+      setError(null);
+    } catch (reason) {
+      setError(errorText(reason));
+      throw reason;
+    }
+  }
+
   async function openExternal(url: string) {
     try {
       await openUrl(url);
@@ -99,7 +109,9 @@ export function App() {
           <FullView
             projects={state.projects}
             onCreateTask={(projectId, number, title) => run(() => createTask(projectId, number, title))}
-            onStatus={(id, status) => run(() => setTaskStatus(id, status as TaskStatus))}
+            onCreateColumn={(projectId, name) => addColumn(projectId, name)}
+            onDeleteColumn={(id) => run(() => deleteColumn(id))}
+            onMoveTask={(id, columnId) => run(() => setTaskColumn(id, columnId))}
             onSaveLinks={(id, taskUrl, mrUrl) => saveLinks(id, taskUrl, mrUrl)}
             onOpenUrl={(url) => openExternal(url)}
             onDeleteTask={(id) => run(() => deleteTask(id))}

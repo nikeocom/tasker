@@ -18,68 +18,29 @@ pub const PALETTE: [&str; 12] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
-    Todo,
-    InProgress,
-    Review,
-    Testing,
+    Active,
     Merged,
 }
 
 impl TaskStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Todo => "todo",
-            Self::InProgress => "in_progress",
-            Self::Review => "review",
-            Self::Testing => "testing",
-            Self::Merged => "merged",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "todo" => Ok(Self::Todo),
-            "in_progress" => Ok(Self::InProgress),
-            "review" => Ok(Self::Review),
-            "testing" => Ok(Self::Testing),
-            "merged" => Ok(Self::Merged),
-            _ => Err("Неизвестный статус".into()),
+    pub fn from_db(value: &str) -> Self {
+        if value == "merged" {
+            Self::Merged
+        } else {
+            Self::Active
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StatusCounts {
-    pub todo: i64,
-    pub in_progress: i64,
-    pub review: i64,
-    pub testing: i64,
-    pub merged: i64,
-}
-
-impl StatusCounts {
-    pub fn bump(&mut self, status: TaskStatus) {
-        match status {
-            TaskStatus::Todo => self.todo += 1,
-            TaskStatus::InProgress => self.in_progress += 1,
-            TaskStatus::Review => self.review += 1,
-            TaskStatus::Testing => self.testing += 1,
-            TaskStatus::Merged => self.merged += 1,
-        }
-    }
-}
-
-impl Default for StatusCounts {
-    fn default() -> Self {
-        Self {
-            todo: 0,
-            in_progress: 0,
-            review: 0,
-            testing: 0,
-            merged: 0,
-        }
-    }
+pub struct Column {
+    pub id: String,
+    pub name: String,
+    pub position: i64,
+    pub is_review: bool,
+    pub is_testing: bool,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +51,7 @@ pub struct Task {
     pub number: i64,
     pub title: String,
     pub status: TaskStatus,
+    pub column_id: Option<String>,
     pub task_url: Option<String>,
     pub mr_url: Option<String>,
     pub merged_commit: Option<String>,
@@ -109,7 +71,7 @@ pub struct ProjectDetails {
     pub git_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    pub counts: StatusCounts,
+    pub columns: Vec<Column>,
     pub tasks: Vec<Task>,
 }
 
@@ -132,6 +94,17 @@ pub fn next_color(used: &[String]) -> String {
         .copied()
         .unwrap_or(PALETTE[0])
         .to_string()
+}
+
+pub fn normalize_column_name(input: &str) -> Result<String, String> {
+    let name = input.trim();
+    if name.is_empty() {
+        return Err("Введите название колонки".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("Название колонки слишком длинное".into());
+    }
+    Ok(name.to_string())
 }
 
 pub fn normalize_task_number(input: &str) -> Result<i64, String> {
@@ -192,6 +165,13 @@ mod tests {
         assert_eq!(next_color(&[]), PALETTE[0]);
         let used = vec![PALETTE[0].to_string()];
         assert_eq!(next_color(&used), PALETTE[1]);
+    }
+
+    #[test]
+    fn normalizes_column_names() {
+        assert_eq!(normalize_column_name("  Готово ").unwrap(), "Готово");
+        assert!(normalize_column_name("   ").is_err());
+        assert!(normalize_column_name(&"а".repeat(41)).is_err());
     }
 
     #[test]

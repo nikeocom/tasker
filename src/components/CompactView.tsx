@@ -1,4 +1,12 @@
-import { COLUMNS, type Project, type Task } from "../types";
+import type { Column, Project, Task } from "../types";
+
+const COLUMN_TONES = ["todo", "progress", "violet", "pink", "teal", "orange"] as const;
+
+function columnTone(column: Column): string {
+  if (column.isReview) return "review";
+  if (column.isTesting) return "testing";
+  return COLUMN_TONES[column.position % COLUMN_TONES.length];
+}
 
 interface Props {
   projects: Project[];
@@ -12,39 +20,45 @@ export function CompactView({ projects, onOpenUrl }: Props) {
 
   return (
     <div className="compact">
-      <div className="compact-head">
-        <span>Проект</span>
-        {COLUMNS.map((column) => (
-          <span key={column.id} title={column.label}>
-            {column.short}
-          </span>
-        ))}
-      </div>
       <ul>
         {projects.map((project) => {
-          const tasks = project.tasks.filter((task) => task.status !== "merged");
+          const columnsById = new Map(project.columns.map((column) => [column.id, column]));
+          const tasks = project.tasks
+            .filter((task) => task.status !== "merged" && task.columnId != null && columnsById.has(task.columnId))
+            .sort((left, right) => {
+              const leftColumn = columnsById.get(left.columnId!)!;
+              const rightColumn = columnsById.get(right.columnId!)!;
+              return leftColumn.position - rightColumn.position || left.number - right.number;
+            });
           return (
             <li key={project.id}>
-              <div className="compact-row">
-                <span className="project-name">
-                  <i className="swatch" style={{ background: project.color }} />
-                  <span>{project.name}</span>
-                </span>
-                {COLUMNS.map((column) => (
-                  <span
-                    key={column.id}
-                    className={column.id === "review" ? "count review" : "count"}
-                    title={column.label}
-                  >
-                    {project.counts[column.count]}
+              <span className="project-name">
+                <i className="swatch" style={{ background: project.color }} />
+                <span>{project.name}</span>
+              </span>
+              <div className="compact-counts">
+                {project.columns.map((column) => (
+                  <span key={column.id} className={`compact-count tone-${columnTone(column)}`}>
+                    <i className="tone-dot" />
+                    <span>{column.name}</span>
+                    <b>{column.count}</b>
                   </span>
                 ))}
               </div>
               {tasks.length > 0 ? (
                 <div className="compact-chips">
-                  {tasks.map((task) => (
-                    <TaskChip key={task.id} task={task} onOpenUrl={onOpenUrl} />
-                  ))}
+                  {tasks.map((task) => {
+                    const column = columnsById.get(task.columnId!)!;
+                    return (
+                      <TaskChip
+                        key={task.id}
+                        task={task}
+                        tone={columnTone(column)}
+                        columnName={column.name}
+                        onOpenUrl={onOpenUrl}
+                      />
+                    );
+                  })}
                 </div>
               ) : null}
             </li>
@@ -55,12 +69,23 @@ export function CompactView({ projects, onOpenUrl }: Props) {
   );
 }
 
-function TaskChip({ task, onOpenUrl }: { task: Task; onOpenUrl: (url: string) => Promise<void> }) {
+function TaskChip({
+  task,
+  tone,
+  columnName,
+  onOpenUrl,
+}: {
+  task: Task;
+  tone: string;
+  columnName: string;
+  onOpenUrl: (url: string) => Promise<void>;
+}) {
   const url = task.taskUrl ?? task.mrUrl;
-  const className = task.status === "review" ? "compact-chip review" : "compact-chip";
+  const className = `compact-chip tone-${tone}`;
+  const title = `${columnName}: ${task.title}`;
   if (!url) {
     return (
-      <span className={className} title={task.title}>
+      <span className={className} title={title}>
         {task.number}
       </span>
     );
@@ -70,7 +95,7 @@ function TaskChip({ task, onOpenUrl }: { task: Task; onOpenUrl: (url: string) =>
     <button
       type="button"
       className={className}
-      title={viaMr ? `${task.title}. Открыть MR` : task.title}
+      title={viaMr ? `${title}. Открыть MR` : title}
       aria-label={viaMr ? `MR ${task.number}` : `Задача ${task.number}`}
       onClick={() => void onOpenUrl(url)}
     >

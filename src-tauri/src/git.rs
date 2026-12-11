@@ -316,10 +316,17 @@ mod tests {
         db::create_task(&conn, &project_id, "#123", "Починить вход").unwrap();
         db::create_task(&conn, &project_id, "456", "Другая").unwrap();
         let state = db::load_state(&conn).unwrap();
+        let review_id = state.projects[0]
+            .columns
+            .iter()
+            .find(|column| column.is_review)
+            .unwrap()
+            .id
+            .clone();
         let task_123 = state.projects[0].tasks.iter().find(|task| task.number == 123).unwrap();
         let task_456 = state.projects[0].tasks.iter().find(|task| task.number == 456).unwrap();
-        db::set_task_status(&conn, &task_123.id, TaskStatus::Review).unwrap();
-        db::set_task_status(&conn, &task_456.id, TaskStatus::Review).unwrap();
+        db::set_task_column(&conn, &task_123.id, &review_id).unwrap();
+        db::set_task_column(&conn, &task_456.id, &review_id).unwrap();
         assert_eq!(db::load_state(&conn).unwrap().review_count, 2);
 
         let commits = vec![
@@ -335,7 +342,8 @@ mod tests {
         assert_eq!(merged.merged_commit.as_deref(), Some("cccccccc"));
         assert_eq!(merged.merged_subject.as_deref(), Some("123: Починить вход"));
         let still_review = state.projects[0].tasks.iter().find(|task| task.number == 456).unwrap();
-        assert_eq!(still_review.status, TaskStatus::Review);
+        assert_eq!(still_review.status, TaskStatus::Active);
+        assert_eq!(still_review.column_id.as_deref(), Some(review_id.as_str()));
 
         let updated_at = merged.updated_at.clone();
         assert_eq!(apply_observed_commits(&conn, &project_id, &commits).unwrap(), 0);

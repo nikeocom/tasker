@@ -2,7 +2,7 @@ use tauri::{AppHandle, State};
 
 use crate::db::{self, Db};
 use crate::git::{PollKind, Poller};
-use crate::model::{normalize_http_url, AppState, TaskStatus};
+use crate::model::{normalize_http_url, AppState};
 use crate::tray;
 
 fn paint_tray(app: &AppHandle, state: &AppState) {
@@ -57,9 +57,26 @@ pub fn create_task(app: AppHandle, db: State<Db>, project_id: String, number: St
 }
 
 #[tauri::command]
-pub fn set_task_status(app: AppHandle, db: State<Db>, id: String, status: String) -> Result<AppState, String> {
-    let status = TaskStatus::parse(&status)?;
-    db::write_state(&db, |conn| db::set_task_status(conn, &id, status), |state| paint_tray(&app, state))
+pub fn create_column(app: AppHandle, db: State<Db>, project_id: String, name: String) -> Result<AppState, String> {
+    db::write_state(
+        &db,
+        |conn| db::create_column(conn, &project_id, &name),
+        |state| paint_tray(&app, state),
+    )
+}
+
+#[tauri::command]
+pub fn delete_column(app: AppHandle, db: State<Db>, id: String) -> Result<AppState, String> {
+    db::write_state(&db, |conn| db::delete_column(conn, &id), |state| paint_tray(&app, state))
+}
+
+#[tauri::command]
+pub fn set_task_column(app: AppHandle, db: State<Db>, id: String, column_id: String) -> Result<AppState, String> {
+    db::write_state(
+        &db,
+        |conn| db::set_task_column(conn, &id, &column_id),
+        |state| paint_tray(&app, state),
+    )
 }
 
 #[tauri::command]

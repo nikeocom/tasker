@@ -1,11 +1,13 @@
 import { FormEvent, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { COLUMNS, errorText, type Project, type Task, type TaskStatus } from "../types";
+import { errorText, type Column, type Project, type Task } from "../types";
 
 interface Props {
   projects: Project[];
   onCreateTask: (projectId: string, number: string, title: string) => Promise<void>;
-  onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
+  onCreateColumn: (projectId: string, name: string) => Promise<void>;
+  onDeleteColumn: (columnId: string) => Promise<void>;
+  onMoveTask: (taskId: string, columnId: string) => Promise<void>;
   onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
   onOpenUrl: (url: string) => Promise<void>;
   onDeleteTask: (taskId: string) => Promise<void>;
@@ -15,7 +17,7 @@ interface Props {
 
 export function FullView(props: Props) {
   if (props.projects.length === 0) {
-    return <p className="empty">Полный вид покажет четыре колонки, как только появится первый проект.</p>;
+    return <p className="empty">Полный вид покажет колонки проекта, как только появится первый проект.</p>;
   }
 
   return (
@@ -25,7 +27,9 @@ export function FullView(props: Props) {
           key={project.id}
           project={project}
           onCreateTask={props.onCreateTask}
-          onStatus={props.onStatus}
+          onCreateColumn={props.onCreateColumn}
+          onDeleteColumn={props.onDeleteColumn}
+          onMoveTask={props.onMoveTask}
           onSaveLinks={props.onSaveLinks}
           onOpenUrl={props.onOpenUrl}
           onDeleteTask={props.onDeleteTask}
@@ -40,7 +44,9 @@ export function FullView(props: Props) {
 function ProjectCard({
   project,
   onCreateTask,
-  onStatus,
+  onCreateColumn,
+  onDeleteColumn,
+  onMoveTask,
   onSaveLinks,
   onOpenUrl,
   onDeleteTask,
@@ -49,6 +55,9 @@ function ProjectCard({
 }: { project: Project } & Omit<Props, "projects">) {
   const [number, setNumber] = useState("");
   const [title, setTitle] = useState("");
+  const [columnName, setColumnName] = useState("");
+  const [columnPending, setColumnPending] = useState(false);
+  const [confirmColumn, setConfirmColumn] = useState<string | null>(null);
   const [repoPath, setRepoPath] = useState(project.repoPath ?? "");
   const [branch, setBranch] = useState(project.watchBranch || "dev");
   useEffect(() => {
@@ -71,6 +80,23 @@ function ProjectCard({
       setPending(false);
     }
   }
+
+  async function addColumn(event: FormEvent) {
+    event.preventDefault();
+    if (columnPending || columnName.trim() === "") return;
+    setColumnPending(true);
+    try {
+      await onCreateColumn(project.id, columnName);
+      setColumnName("");
+      setConfirmColumn(null);
+    } catch {
+      // The banner already shows the reason, and the draft stays open.
+    } finally {
+      setColumnPending(false);
+    }
+  }
+
+  const landing = project.columns.find((column) => column.isTesting) ?? project.columns[0];
 
   async function browse() {
     try {
@@ -162,20 +188,56 @@ function ProjectCard({
         </button>
       </form>
 
+      <form className="column-composer" onSubmit={(event) => void addColumn(event)}>
+        <input
+          value={columnName}
+          onChange={(event) => setColumnName(event.target.value)}
+          placeholder="Новая колонка"
+          aria-label={`Новая колонка в ${project.name}`}
+          maxLength={40}
+        />
+        <button type="submit" disabled={columnPending || columnName.trim() === ""}>
+          Колонка
+        </button>
+      </form>
+
       <div className="board">
-        {COLUMNS.map((column) => {
-          const tasks = project.tasks.filter((task) => task.status === column.id);
+        {project.columns.map((column) => {
+          const tasks = project.tasks.filter((task) => task.columnId === column.id);
+          const confirming = confirmColumn === column.id;
+          const fallback = fallbackColumn(project.columns, column.id);
           return (
-            <div key={column.id} className={column.id === "review" ? "column review" : "column"}>
+            <div key={column.id} className={column.isReview ? "column review" : "column"}>
               <div className="column-head">
-                <span>{column.label}</span>
+                <span className="column-name">{column.name}</span>
                 <b>{tasks.length}</b>
               </div>
+              {project.columns.length > 1 ? (
+                confirming ? (
+                  <div className="column-confirm">
+                    {tasks.length > 0 && fallback ? <span>Задачи перейдут в «{fallback.name}»</span> : null}
+                    {column.isReview ? <span>Цифра в трее больше не учтёт эту колонку</span> : null}
+                    <span className="confirm-delete">
+                      <button type="button" className="quiet danger" onClick={() => void onDeleteColumn(column.id)}>
+                        Удалить
+                      </button>
+                      <button type="button" className="quiet" onClick={() => setConfirmColumn(null)}>
+                        Отмена
+                      </button>
+                    </span>
+                  </div>
+                ) : (
+                  <button type="button" className="quiet danger tiny" onClick={() => setConfirmColumn(column.id)}>
+                    Удалить колонку
+                  </button>
+                )
+              ) : null}
               {tasks.map((task) => (
                 <TaskCard
                   key={task.id}
                   task={task}
-                  onStatus={onStatus}
+                  columns={project.columns}
+                  onMove={onMoveTask}
                   onSaveLinks={onSaveLinks}
                   onOpenUrl={onOpenUrl}
                   onDelete={onDeleteTask}
@@ -196,9 +258,11 @@ function ProjectCard({
               <span className="task-title">{task.title}</span>
               <TaskLinks task={task} onSaveLinks={onSaveLinks} onOpenUrl={onOpenUrl} />
               {task.mergedSubject ? <span className="subject">{task.mergedSubject}</span> : null}
-              <button type="button" className="quiet" onClick={() => void onStatus(task.id, "testing")}>
-                Вернуть на тестирование
-              </button>
+              {landing ? (
+                <button type="button" className="quiet" onClick={() => void onMoveTask(task.id, landing.id)}>
+                  Вернуть в «{landing.name}»
+                </button>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -207,15 +271,24 @@ function ProjectCard({
   );
 }
 
+function fallbackColumn(columns: Column[], id: string): Column | undefined {
+  const ordered = [...columns].sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+  const index = ordered.findIndex((column) => column.id === id);
+  if (index < 0 || ordered.length < 2) return undefined;
+  return ordered[index - 1] ?? ordered[index + 1];
+}
+
 function TaskCard({
   task,
-  onStatus,
+  columns,
+  onMove,
   onSaveLinks,
   onOpenUrl,
   onDelete,
 }: {
   task: Task;
-  onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
+  columns: Column[];
+  onMove: (taskId: string, columnId: string) => Promise<void>;
   onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
   onOpenUrl: (url: string) => Promise<void>;
   onDelete: (taskId: string) => Promise<void>;
@@ -229,13 +302,13 @@ function TaskCard({
       <TaskLinks task={task} onSaveLinks={onSaveLinks} onOpenUrl={onOpenUrl} />
       <div className="task-actions">
         <select
-          aria-label={`Статус задачи ${task.number}`}
-          value={task.status}
-          onChange={(event) => void onStatus(task.id, event.target.value as TaskStatus)}
+          aria-label={`Колонка задачи ${task.number}`}
+          value={task.columnId ?? ""}
+          onChange={(event) => void onMove(task.id, event.target.value)}
         >
-          {COLUMNS.map((column) => (
+          {columns.map((column) => (
             <option key={column.id} value={column.id}>
-              {column.label}
+              {column.name}
             </option>
           ))}
         </select>

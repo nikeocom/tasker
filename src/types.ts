@@ -1,13 +1,14 @@
-export type TaskStatus = "todo" | "in_progress" | "review" | "testing" | "merged";
+export type TaskStatus = "active" | "merged";
 
 export type ViewMode = "compact" | "full";
 
-export interface StatusCounts {
-  todo: number;
-  inProgress: number;
-  review: number;
-  testing: number;
-  merged: number;
+export interface Column {
+  id: string;
+  name: string;
+  position: number;
+  isReview: boolean;
+  isTesting: boolean;
+  count: number;
 }
 
 export interface Task {
@@ -16,6 +17,7 @@ export interface Task {
   number: number;
   title: string;
   status: TaskStatus;
+  columnId: string | null;
   taskUrl: string | null;
   mrUrl: string | null;
   mergedCommit: string | null;
@@ -33,7 +35,7 @@ export interface Project {
   gitError: string | null;
   createdAt: string;
   updatedAt: string;
-  counts: StatusCounts;
+  columns: Column[];
   tasks: Task[];
 }
 
@@ -43,13 +45,6 @@ export interface AppState {
   reviewCount: number;
   revision: number;
 }
-
-export const COLUMNS: { id: Exclude<TaskStatus, "merged">; label: string; short: string; count: keyof StatusCounts }[] = [
-  { id: "todo", label: "Надо сделать", short: "Сделать", count: "todo" },
-  { id: "in_progress", label: "В работе", short: "В работе", count: "inProgress" },
-  { id: "review", label: "На ревью", short: "Ревью", count: "review" },
-  { id: "testing", label: "На тестировании", short: "Тест", count: "testing" },
-];
 
 export function errorText(error: unknown): string {
   if (typeof error === "string") return error;
