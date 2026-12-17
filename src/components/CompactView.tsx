@@ -1,3 +1,6 @@
+import type { MouseEvent } from "react";
+import { ProjectNotes } from "./ProjectNotes";
+import { useLinkMenu } from "./LinkMenu";
 import type { Column, Project, Task } from "../types";
 
 const COLUMN_TONES = ["todo", "progress", "violet", "pink", "teal", "orange"] as const;
@@ -11,9 +14,12 @@ function columnTone(column: Column): string {
 interface Props {
   projects: Project[];
   onOpenUrl: (url: string) => Promise<void>;
+  onCreateNote: (projectId: string) => Promise<void>;
+  onOpenNote: (id: string) => Promise<void>;
 }
 
-export function CompactView({ projects, onOpenUrl }: Props) {
+export function CompactView({ projects, onOpenUrl, onCreateNote, onOpenNote }: Props) {
+  const { onLinkContextMenu, menu } = useLinkMenu();
   if (projects.length === 0) {
     return <p className="empty">Пока нет проектов. Название сверху — и у проекта появится свой цвет.</p>;
   }
@@ -56,15 +62,18 @@ export function CompactView({ projects, onOpenUrl }: Props) {
                         tone={columnTone(column)}
                         columnName={column.name}
                         onOpenUrl={onOpenUrl}
+                        onLinkContextMenu={onLinkContextMenu}
                       />
                     );
                   })}
                 </div>
               ) : null}
+              <ProjectNotes notes={project.notes ?? []} onCreate={() => void onCreateNote(project.id)} onOpen={(id) => void onOpenNote(id)} />
             </li>
           );
         })}
       </ul>
+      {menu}
     </div>
   );
 }
@@ -74,13 +83,15 @@ function TaskChip({
   tone,
   columnName,
   onOpenUrl,
+  onLinkContextMenu,
 }: {
   task: Task;
   tone: string;
   columnName: string;
   onOpenUrl: (url: string) => Promise<void>;
+  onLinkContextMenu: (event: MouseEvent, url: string) => void;
 }) {
-  const url = task.taskUrl ?? task.mrUrl;
+  const url = task.taskUrl ?? task.mrUrls?.[0];
   const className = `compact-chip tone-${tone}`;
   const title = `${columnName}: ${task.title}`;
   if (!url) {
@@ -98,6 +109,7 @@ function TaskChip({
       title={viaMr ? `${title}. Открыть MR` : title}
       aria-label={viaMr ? `MR ${task.number}` : `Задача ${task.number}`}
       onClick={() => void onOpenUrl(url)}
+      onContextMenu={(event) => onLinkContextMenu(event, url)}
     >
       {task.number}
     </button>

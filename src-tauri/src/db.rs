@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -97,8 +98,11 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("Не удалось создать схему: {error}"))?;
     ensure_task_link_columns(conn)?;
+    ensure_task_mr_links(conn)?;
     ensure_task_column_id(conn)?;
-    ensure_project_columns(conn)
+    ensure_project_columns(conn)?;
+    crate::notes::ensure(conn)?;
+    crate::workout::ensure(conn)
 }
 
 fn task_column_names(conn: &Connection) -> Result<Vec<String>, String> {
@@ -121,6 +125,36 @@ fn ensure_task_link_columns(conn: &Connection) -> Result<(), String> {
         conn.execute("ALTER TABLE tasks ADD COLUMN mr_url TEXT", [])
             .map_err(|error| format!("Не удалось добавить ссылку на MR: {error}"))?;
     }
+    Ok(())
+}
+
+fn ensure_task_mr_links(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS task_mr_links (
+            task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            PRIMARY KEY (task_id, position)
+        );
+        CREATE INDEX IF NOT EXISTS task_mr_links_task_idx ON task_mr_links(task_id);
+        ",
+    )
+    .map_err(|error| format!("Не удалось создать ссылки на MR: {error}"))?;
+    let transaction = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO task_mr_links (task_id, position, url)
+             SELECT id, 0, mr_url FROM tasks
+             WHERE mr_url IS NOT NULL AND mr_url != ''
+               AND id NOT IN (SELECT task_id FROM task_mr_links)",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("UPDATE tasks SET mr_url = NULL WHERE mr_url IS NOT NULL", [])
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -195,7 +229,7 @@ fn ensure_project_columns(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
@@ -261,6 +295,7 @@ pub fn load_state(conn: &Connection) -> Result<AppState, String> {
     for project in project_rows {
         let project = project.map_err(|error| error.to_string())?;
         let tasks = load_tasks(conn, &project.id)?;
+        let notes = crate::notes::summaries(conn, &project.id)?;
         let mut columns = load_columns(conn, &project.id)?;
         for column in &mut columns {
             column.count = tasks
@@ -279,6 +314,7 @@ pub fn load_state(conn: &Connection) -> Result<AppState, String> {
             updated_at: project.updated_at,
             columns,
             tasks,
+            notes,
         });
     }
     let review_count = projects
@@ -287,10 +323,19 @@ pub fn load_state(conn: &Connection) -> Result<AppState, String> {
         .filter(|column| column.is_review)
         .map(|column| column.count)
         .sum();
+    let section = conn
+        .query_row("SELECT value FROM settings WHERE key = 'section'", [], |row| row.get::<_, String>(0))
+        .optional()
+        .map_err(|error| error.to_string())?
+        .filter(|value| value == "tasks" || value == "workouts")
+        .unwrap_or_else(|| "tasks".to_string());
+    let workout = crate::workout::load(conn)?;
     Ok(AppState {
         view,
+        section,
         projects,
         review_count,
+        workout,
         revision: 0,
     })
 }
@@ -331,7 +376,7 @@ fn load_columns(conn: &Connection, project_id: &str) -> Result<Vec<Column>, Stri
 fn load_tasks(conn: &Connection, project_id: &str) -> Result<Vec<Task>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT id, project_id, number, title, status, column_id, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at
+            "SELECT id, project_id, number, title, status, column_id, task_url, merged_commit, merged_subject, created_at, updated_at
              FROM tasks WHERE project_id = ?1 ORDER BY number ASC, id ASC",
         )
         .map_err(|error| error.to_string())?;
@@ -347,15 +392,14 @@ fn load_tasks(conn: &Connection, project_id: &str) -> Result<Vec<Task>, String> 
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
+                row.get::<_, String>(9)?,
                 row.get::<_, String>(10)?,
-                row.get::<_, String>(11)?,
             ))
         })
         .map_err(|error| error.to_string())?;
     let mut tasks = Vec::new();
     for row in rows {
-        let (id, project_id, number, title, status, column_id, task_url, mr_url, merged_commit, merged_subject, created_at, updated_at) =
+        let (id, project_id, number, title, status, column_id, task_url, merged_commit, merged_subject, created_at, updated_at) =
             row.map_err(|error| error.to_string())?;
         let status = TaskStatus::from_db(&status);
         tasks.push(Task {
@@ -366,14 +410,42 @@ fn load_tasks(conn: &Connection, project_id: &str) -> Result<Vec<Task>, String> 
             column_id: if status == TaskStatus::Merged { None } else { column_id },
             status,
             task_url,
-            mr_url,
+            mr_urls: Vec::new(),
             merged_commit,
             merged_subject,
             created_at,
             updated_at,
         });
     }
+    drop(statement);
+    let mr_urls = load_mr_urls(conn, project_id)?;
+    for task in &mut tasks {
+        if let Some(urls) = mr_urls.get(&task.id) {
+            task.mr_urls.clone_from(urls);
+        }
+    }
     Ok(tasks)
+}
+
+fn load_mr_urls(conn: &Connection, project_id: &str) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT link.task_id, link.url
+             FROM task_mr_links link
+             JOIN tasks ON tasks.id = link.task_id
+             WHERE tasks.project_id = ?1
+             ORDER BY link.position ASC, link.url ASC",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|error| error.to_string())?;
+    let mut urls = HashMap::new();
+    for row in rows {
+        let (task_id, url) = row.map_err(|error| error.to_string())?;
+        urls.entry(task_id).or_insert_with(Vec::new).push(url);
+    }
+    Ok(urls)
 }
 
 pub fn create_project(conn: &Connection, name: &str) -> Result<(), String> {
@@ -603,18 +675,45 @@ pub fn set_task_column(conn: &Connection, id: &str, column_id: &str) -> Result<(
     Ok(())
 }
 
-pub fn set_task_links(conn: &Connection, id: &str, task_url: &str, mr_url: &str) -> Result<(), String> {
+pub fn set_task_links(conn: &Connection, id: &str, task_url: &str, mr_urls: &[String]) -> Result<(), String> {
     let task_url = normalize_http_url(task_url)?;
-    let mr_url = normalize_http_url(mr_url)?;
-    let updated = conn
-        .execute(
-            "UPDATE tasks SET task_url = ?1, mr_url = ?2, updated_at = ?3 WHERE id = ?4",
-            params![task_url, mr_url, now(), id],
-        )
+    let mut links = Vec::new();
+    for url in mr_urls {
+        let Some(url) = normalize_http_url(url)? else {
+            continue;
+        };
+        if !links.iter().any(|existing: &String| existing == &url) {
+            links.push(url);
+        }
+    }
+    if links.len() > 20 {
+        return Err("Можно добавить не больше 20 ссылок на MR".into());
+    }
+    let exists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
         .map_err(|error| error.to_string())?;
-    if updated == 0 {
+    if exists == 0 {
         return Err("Задача не найдена".into());
     }
+    let transaction = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE tasks SET task_url = ?1, updated_at = ?2 WHERE id = ?3",
+            params![task_url, now(), id],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("DELETE FROM task_mr_links WHERE task_id = ?1", params![id])
+        .map_err(|error| error.to_string())?;
+    for (position, url) in links.iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO task_mr_links (task_id, position, url) VALUES (?1, ?2, ?3)",
+                params![id, position as i64, url],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -625,6 +724,19 @@ pub fn delete_task(conn: &Connection, id: &str) -> Result<(), String> {
     if deleted == 0 {
         return Err("Задача не найдена".into());
     }
+    Ok(())
+}
+
+pub fn set_section(conn: &Connection, section: &str) -> Result<(), String> {
+    if section != "tasks" && section != "workouts" {
+        return Err("Неизвестный раздел".into());
+    }
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('section', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![section],
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -724,16 +836,77 @@ mod tests {
         create_task(&conn, &project_id, "12", "Оплата").unwrap();
         let task_id = load_state(&conn).unwrap().projects[0].tasks[0].id.clone();
 
-        set_task_links(&conn, &task_id, "https://tracker.example/12", "https://gitlab.example/mr/3").unwrap();
+        set_task_links(
+            &conn,
+            &task_id,
+            "https://tracker.example/12",
+            &[
+                "https://gitlab.example/mr/3".into(),
+                "  ".into(),
+                "https://gitlab.example/mr/4".into(),
+                "https://gitlab.example/mr/3".into(),
+            ],
+        )
+        .unwrap();
         let task = load_state(&conn).unwrap().projects.into_iter().next().unwrap().tasks.into_iter().next().unwrap();
         assert_eq!(task.task_url.as_deref(), Some("https://tracker.example/12"));
-        assert_eq!(task.mr_url.as_deref(), Some("https://gitlab.example/mr/3"));
+        assert_eq!(
+            task.mr_urls,
+            vec!["https://gitlab.example/mr/3".to_string(), "https://gitlab.example/mr/4".to_string()]
+        );
 
-        set_task_links(&conn, &task_id, "", "  ").unwrap();
+        set_task_links(&conn, &task_id, "", &["  ".into()]).unwrap();
         let task = load_state(&conn).unwrap().projects.into_iter().next().unwrap().tasks.into_iter().next().unwrap();
         assert_eq!(task.task_url, None);
-        assert_eq!(task.mr_url, None);
-        assert!(set_task_links(&conn, &task_id, "javascript:alert(1)", "").is_err());
+        assert!(task.mr_urls.is_empty());
+        assert!(set_task_links(&conn, &task_id, "javascript:alert(1)", &[]).is_err());
+    }
+
+    #[test]
+    fn keeps_an_existing_mr_link_when_several_are_allowed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                repo_path TEXT,
+                watch_branch TEXT NOT NULL DEFAULT 'dev',
+                git_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                number INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_url TEXT,
+                mr_url TEXT,
+                merged_commit TEXT,
+                merged_subject TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, number)
+            );
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO projects (id, name, color, watch_branch, created_at, updated_at)
+            VALUES ('p', 'glcore', '#E5484D', 'dev', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO tasks (id, project_id, number, title, status, mr_url, created_at, updated_at)
+            VALUES ('t', 'p', 12, 'Оплата', 'todo', 'https://gitlab.example/mr/9', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            ",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let task = load_state(&conn).unwrap().projects.into_iter().next().unwrap().tasks.into_iter().next().unwrap();
+        assert_eq!(task.mr_urls, vec!["https://gitlab.example/mr/9".to_string()]);
+        let stored: Option<String> = conn.query_row("SELECT mr_url FROM tasks WHERE id = 't'", [], |row| row.get(0)).unwrap();
+        assert_eq!(stored, None);
+        migrate(&conn).unwrap();
+        let task = load_state(&conn).unwrap().projects.into_iter().next().unwrap().tasks.into_iter().next().unwrap();
+        assert_eq!(task.mr_urls, vec!["https://gitlab.example/mr/9".to_string()]);
     }
 
     #[test]

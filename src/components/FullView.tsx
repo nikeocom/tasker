@@ -1,5 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { useLinkMenu } from "./LinkMenu";
+import { ProjectNotes } from "./ProjectNotes";
 import { errorText, type Column, type Project, type Task } from "../types";
 
 interface Props {
@@ -8,11 +10,13 @@ interface Props {
   onCreateColumn: (projectId: string, name: string) => Promise<void>;
   onDeleteColumn: (columnId: string) => Promise<void>;
   onMoveTask: (taskId: string, columnId: string) => Promise<void>;
-  onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
+  onSaveLinks: (taskId: string, taskUrl: string, mrUrls: string[]) => Promise<void>;
   onOpenUrl: (url: string) => Promise<void>;
   onDeleteTask: (taskId: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onSaveRepo: (projectId: string, repoPath: string, watchBranch: string) => Promise<void>;
+  onCreateNote: (projectId: string) => Promise<void>;
+  onOpenNote: (id: string) => Promise<void>;
 }
 
 export function FullView(props: Props) {
@@ -35,6 +39,8 @@ export function FullView(props: Props) {
           onDeleteTask={props.onDeleteTask}
           onDeleteProject={props.onDeleteProject}
           onSaveRepo={props.onSaveRepo}
+          onCreateNote={props.onCreateNote}
+          onOpenNote={props.onOpenNote}
         />
       ))}
     </div>
@@ -52,6 +58,8 @@ function ProjectCard({
   onDeleteTask,
   onDeleteProject,
   onSaveRepo,
+  onCreateNote,
+  onOpenNote,
 }: { project: Project } & Omit<Props, "projects">) {
   const [number, setNumber] = useState("");
   const [title, setTitle] = useState("");
@@ -166,6 +174,8 @@ function ProjectCard({
         <button type="submit">Следить</button>
       </form>
       {localError || project.gitError ? <p className="git-error">{localError || project.gitError}</p> : null}
+
+      <ProjectNotes notes={project.notes ?? []} onCreate={() => void onCreateNote(project.id)} onOpen={(id) => void onOpenNote(id)} />
 
       <form className="task-composer" onSubmit={addTask}>
         <input
@@ -289,7 +299,7 @@ function TaskCard({
   task: Task;
   columns: Column[];
   onMove: (taskId: string, columnId: string) => Promise<void>;
-  onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
+  onSaveLinks: (taskId: string, taskUrl: string, mrUrls: string[]) => Promise<void>;
   onOpenUrl: (url: string) => Promise<void>;
   onDelete: (taskId: string) => Promise<void>;
 }) {
@@ -326,23 +336,31 @@ function TaskLinks({
   onOpenUrl,
 }: {
   task: Task;
-  onSaveLinks: (taskId: string, taskUrl: string, mrUrl: string) => Promise<void>;
+  onSaveLinks: (taskId: string, taskUrl: string, mrUrls: string[]) => Promise<void>;
   onOpenUrl: (url: string) => Promise<void>;
 }) {
+  const savedMrUrls = task.mrUrls ?? [];
+  const { onLinkContextMenu, menu } = useLinkMenu();
   const [editing, setEditing] = useState(false);
   const [taskUrl, setTaskUrl] = useState(task.taskUrl ?? "");
-  const [mrUrl, setMrUrl] = useState(task.mrUrl ?? "");
+  const [mrUrls, setMrUrls] = useState<string[]>(savedMrUrls.length > 0 ? savedMrUrls : [""]);
   const [pending, setPending] = useState(false);
 
-  useEffect(() => {
+  function beginEdit() {
     setTaskUrl(task.taskUrl ?? "");
-    setMrUrl(task.mrUrl ?? "");
-  }, [task.taskUrl, task.mrUrl]);
+    setMrUrls(savedMrUrls.length > 0 ? [...savedMrUrls] : [""]);
+    setEditing(true);
+  }
 
-  function cancel() {
-    setTaskUrl(task.taskUrl ?? "");
-    setMrUrl(task.mrUrl ?? "");
-    setEditing(false);
+  function changeMr(index: number, value: string) {
+    setMrUrls((current) => current.map((url, item) => (item === index ? value : url)));
+  }
+
+  function removeMr(index: number) {
+    setMrUrls((current) => {
+      const next = current.filter((_, item) => item !== index);
+      return next.length === 0 ? [""] : next;
+    });
   }
 
   async function save(event: FormEvent) {
@@ -350,7 +368,7 @@ function TaskLinks({
     if (pending) return;
     setPending(true);
     try {
-      await onSaveLinks(task.id, taskUrl, mrUrl);
+      await onSaveLinks(task.id, taskUrl, mrUrls);
       setEditing(false);
     } catch {
       // The banner already shows the reason, and the draft stays open.
@@ -370,18 +388,32 @@ function TaskLinks({
           spellCheck={false}
           autoFocus
         />
-        <input
-          value={mrUrl}
-          onChange={(event) => setMrUrl(event.target.value)}
-          placeholder="Ссылка на MR"
-          aria-label={`Ссылка на MR ${task.number}`}
-          spellCheck={false}
-        />
+        {mrUrls.map((url, index) => (
+          <div className="mr-row" key={index}>
+            <input
+              value={url}
+              onChange={(event) => changeMr(index, event.target.value)}
+              placeholder="Ссылка на MR"
+              aria-label={`Ссылка на MR ${index + 1} задачи ${task.number}`}
+              spellCheck={false}
+            />
+            {mrUrls.length > 1 || url.trim() !== "" ? (
+              <button type="button" className="quiet tiny" aria-label={`Убрать MR ${index + 1}`} onClick={() => removeMr(index)}>
+                ×
+              </button>
+            ) : null}
+          </div>
+        ))}
+        {mrUrls.length < 20 ? (
+          <button type="button" className="quiet tiny" onClick={() => setMrUrls((current) => [...current, ""])}>
+            + MR
+          </button>
+        ) : null}
         <span className="link-actions">
           <button type="submit" disabled={pending}>
             Сохранить
           </button>
-          <button type="button" className="quiet" onClick={cancel}>
+          <button type="button" className="quiet" onClick={() => setEditing(false)}>
             Отмена
           </button>
         </span>
@@ -389,22 +421,34 @@ function TaskLinks({
     );
   }
 
-  const hasLink = task.taskUrl != null || task.mrUrl != null;
+  const hasLink = task.taskUrl != null || savedMrUrls.length > 0;
   return (
     <div className="task-links">
       {task.taskUrl ? (
-        <button type="button" className="text-link" onClick={() => void onOpenUrl(task.taskUrl!)}>
+        <button
+          type="button"
+          className="text-link"
+          onClick={() => void onOpenUrl(task.taskUrl!)}
+          onContextMenu={(event) => onLinkContextMenu(event, task.taskUrl!)}
+        >
           Задача
         </button>
       ) : null}
-      {task.mrUrl ? (
-        <button type="button" className="text-link" onClick={() => void onOpenUrl(task.mrUrl!)}>
-          MR
+      {savedMrUrls.map((url, index) => (
+        <button
+          key={url}
+          type="button"
+          className="text-link"
+          onClick={() => void onOpenUrl(url)}
+          onContextMenu={(event) => onLinkContextMenu(event, url)}
+        >
+          {savedMrUrls.length === 1 ? "MR" : `MR ${index + 1}`}
         </button>
-      ) : null}
-      <button type="button" className="quiet tiny" onClick={() => setEditing(true)}>
+      ))}
+      <button type="button" className="quiet tiny" onClick={beginEdit}>
         {hasLink ? "Изменить" : "+ ссылки"}
       </button>
+      {menu}
     </div>
   );
 }
